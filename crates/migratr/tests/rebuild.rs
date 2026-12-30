@@ -2,7 +2,7 @@ use std::fs;
 
 use migratr::{
     AtomicError, Executor, LedgerRow, MigrateError, Migration, RusqliteExecutor, SchemaSnapshot,
-    load_dir, rebuild_tables, up,
+    down, load_dir, rebuild_tables, up,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -479,7 +479,8 @@ impl Executor for D1Like {
             if upper.contains("TEMP ") || upper.contains("TEMPORARY ") {
                 return Err(refused(statement));
             }
-            if upper.contains("PRAGMA") && upper.contains("FOREIGN_KEYS") {
+            // `PRAGMA defer_foreign_keys` it takes, in a transaction.
+            if upper.contains("PRAGMA FOREIGN_KEYS") {
                 return Err(refused(statement));
             }
         }
@@ -1319,4 +1320,222 @@ fn a_table_made_with_checks_unique_and_a_trigger_keeps_all_three_after_a_rebuild
     conn.execute("INSERT INTO seats VALUES (4, 1, 2)", [])
         .expect("a valid row");
     assert_eq!(query_i64(conn, "SELECT count(*) FROM log"), logged + 1);
+}
+
+/// Families of tables that reference each other further than one level from `top`, whose `code`
+/// goes. Each `ACT` is the foreign key's actions, and a key that loses its row falls back on
+/// row 99, or on NULL.
+const DEEP: [(&str, &str); 5] = [
+    (
+        "a chain with a second way round",
+        "CREATE TABLE sale (id INTEGER PRIMARY KEY, album_id INTEGER DEFAULT 99 REFERENCES album (id) ACT);
+         CREATE TABLE album (id INTEGER PRIMARY KEY, top_id INTEGER DEFAULT 99 REFERENCES top (id) ACT);
+         CREATE TABLE refund (id INTEGER PRIMARY KEY, sale_id INTEGER DEFAULT 99 REFERENCES sale (id) ACT,
+           top_id INTEGER DEFAULT 99 REFERENCES top (id) ACT);
+         CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT);
+         INSERT INTO top VALUES (1, 'a', 'one'), (2, 'b', 'two'), (99, 'z', 'none');
+         INSERT INTO album VALUES (1, 1), (2, 1), (3, 2), (99, 99);
+         INSERT INTO sale VALUES (1, 1), (2, 3), (99, 99);
+         INSERT INTO refund VALUES (1, 1, 2), (2, 2, NULL), (99, 99, 99);",
+    ),
+    (
+        "tables that reference themselves",
+        "CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+           boss INTEGER DEFAULT 99 REFERENCES top (id) ACT);
+         CREATE TABLE leaf (id INTEGER PRIMARY KEY, top_id INTEGER DEFAULT 99 REFERENCES top (id) ACT,
+           next INTEGER DEFAULT 99 REFERENCES leaf (id) ACT);
+         CREATE TABLE twig (id INTEGER PRIMARY KEY, leaf_id INTEGER DEFAULT 99 REFERENCES leaf (id) ACT);
+         INSERT INTO top VALUES (1, 'a', 2), (2, 'b', 99), (3, 'c', 1), (99, 'z', 99);
+         INSERT INTO leaf VALUES (1, 1, 2), (2, 3, 1), (99, 99, NULL);
+         INSERT INTO twig VALUES (1, 1), (2, 2), (99, 99);",
+    ),
+    (
+        "a cycle through the table",
+        "CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE,
+           last INTEGER DEFAULT 99 REFERENCES sale (id) ACT);
+         CREATE TABLE album (id INTEGER PRIMARY KEY, top_id INTEGER DEFAULT 99 REFERENCES top (id) ACT);
+         CREATE TABLE sale (id INTEGER PRIMARY KEY, album_id INTEGER DEFAULT 99 REFERENCES album (id) ACT);
+         CREATE TABLE refund (id INTEGER PRIMARY KEY, sale_id INTEGER DEFAULT 99 REFERENCES sale (id) ACT);
+         INSERT INTO top VALUES (1, 'a', 2), (2, 'b', 1), (99, 'z', 99);
+         INSERT INTO album VALUES (1, 1), (2, 2), (99, 99);
+         INSERT INTO sale VALUES (1, 1), (2, 2), (99, 99);
+         INSERT INTO refund VALUES (1, 1), (2, 2), (99, 99);",
+    ),
+    (
+        "a cycle below the table",
+        "CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+         CREATE TABLE album (id INTEGER PRIMARY KEY, top_id INTEGER DEFAULT 99 REFERENCES top (id) ACT,
+           best INTEGER DEFAULT 99 REFERENCES sale (id) ACT);
+         CREATE TABLE sale (id INTEGER PRIMARY KEY, album_id INTEGER DEFAULT 99 REFERENCES album (id) ACT);
+         INSERT INTO top VALUES (1, 'a'), (2, 'b'), (99, 'z');
+         INSERT INTO album VALUES (1, 1, 1), (2, 2, 1), (99, 99, 99);
+         INSERT INTO sale VALUES (1, 1), (2, 2), (99, 99);",
+    ),
+    (
+        "cycles that share tables",
+        "CREATE TABLE top (id TEXT PRIMARY KEY, code TEXT UNIQUE,
+           album_id TEXT DEFAULT 99 REFERENCES album ACT, sale_id TEXT DEFAULT 99, sale_no TEXT DEFAULT 99,
+           FOREIGN KEY (sale_no, sale_id) REFERENCES sale ACT);
+         CREATE TABLE album (id TEXT PRIMARY KEY, top_id TEXT DEFAULT 99 REFERENCES TOP ACT,
+           sale_id TEXT DEFAULT 99 REFERENCES sale (id) ACT) WITHOUT ROWID;
+         CREATE TABLE sale (id TEXT UNIQUE, no TEXT, top_id TEXT DEFAULT 99 REFERENCES top (id) ACT,
+           album_id TEXT DEFAULT 99 REFERENCES album (id) ACT, PRIMARY KEY (no, id));
+         INSERT INTO top VALUES (1, 'a', 2, 1, 1), (2, 'b', 1, 2, 2), (99, 'z', 99, 99, 99);
+         INSERT INTO album VALUES (1, 2, 1), (2, 1, 2), (99, 99, 99);
+         INSERT INTO sale VALUES (1, 1, 1, 2), (2, 2, 2, 1), (99, 99, 99, 99);",
+    ),
+];
+
+/// Every table's rows but for `code`, and the foreign keys it declares.
+fn rows_and_keys(conn: &Connection) -> Vec<(String, Vec<String>, Vec<String>)> {
+    let lines = |sql: &str| -> Vec<String> {
+        let mut statement = conn.prepare(sql).expect(sql);
+        let width = statement.column_count();
+        statement
+            .query_map([], |r| {
+                let cells = (0..width).map(|i| r.get::<_, rusqlite::types::Value>(i));
+                Ok(format!("{:?}", cells.collect::<Result<Vec<_>, _>>()?))
+            })
+            .expect(sql)
+            .collect::<Result<_, _>>()
+            .expect(sql)
+    };
+    names(conn)
+        .into_iter()
+        .filter(|name| !name.starts_with("sqlite_") && name != "_migratr_migrations")
+        .filter(|name| !columns(conn, name).is_empty())
+        .map(|name| {
+            let mut kept = columns(conn, &name);
+            kept.retain(|column| column != "code");
+            let rows = lines(&format!(
+                "SELECT {} FROM {name} ORDER BY id",
+                kept.join(", ")
+            ));
+            let keys = lines(&format!(
+                "SELECT lower(\"table\"), \"from\", \"to\", on_update, on_delete
+                 FROM pragma_foreign_key_list('{name}') ORDER BY 1, 2"
+            ));
+            (name, rows, keys)
+        })
+        .collect()
+}
+
+/// A migration never loses a row it was not told to: the column goes and comes back, and after
+/// each every row of every table, and what it points at, is as it was. The same statements run
+/// where foreign keys cannot be turned off, as on D1, and where they are off.
+#[test]
+fn a_rebuild_keeps_every_row_however_deep_the_tables_that_reference_it_go() {
+    const ACTIONS: [&str; 5] = [
+        "CASCADE",
+        "SET NULL",
+        "SET DEFAULT",
+        "RESTRICT",
+        "NO ACTION",
+    ];
+    let (_dir, migrations) = migration(
+        r#"{"op": "drop_column", "table": "top",
+            "column": {"name": "code", "type": "TEXT", "unique": true}}"#,
+    );
+    for (shape, schema) in DEEP {
+        for on_delete in ACTIONS {
+            for on_update in ACTIONS {
+                for enforced in [true, false] {
+                    let act = format!("ON DELETE {on_delete} ON UPDATE {on_update}");
+                    let label = format!("{shape}, {act}, foreign keys {enforced}");
+                    let mut ex = D1Like {
+                        inner: seeded(&schema.replace("ACT", &act)),
+                        sent: Vec::new(),
+                    };
+                    // What a trigger would write if the rebuild fired it.
+                    let watched = names(ex.inner.connection());
+                    let mut watch = "CREATE TABLE audit (id INTEGER PRIMARY KEY);".to_string();
+                    for table in watched.iter().filter(|name| !name.starts_with("sqlite_")) {
+                        for event in ["DELETE", "UPDATE", "INSERT"] {
+                            watch += &format!(
+                                "CREATE TRIGGER {table}_{event} AFTER {event} ON {table}
+                                 BEGIN INSERT INTO audit VALUES (NULL); END;"
+                            );
+                        }
+                    }
+                    ex.inner.connection().execute_batch(&watch).expect(&label);
+                    ex.inner
+                        .connection()
+                        .pragma_update(None, "foreign_keys", enforced)
+                        .expect("set fk");
+                    let before = rows_and_keys(ex.inner.connection());
+                    let mut every = names(ex.inner.connection());
+                    every.push("_migratr_migrations".to_string());
+                    every.sort();
+
+                    up(&mut ex, &migrations, None).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let conn = ex.inner.connection();
+                    assert!(!columns(conn, "top").contains(&"code".to_string()));
+                    assert_eq!(rows_and_keys(conn), before, "up: {label}");
+
+                    down(&mut ex, &migrations, 1).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let conn = ex.inner.connection();
+                    assert!(columns(conn, "top").contains(&"code".to_string()));
+                    assert_eq!(names(conn), every, "{label}");
+                    assert_eq!(rows_and_keys(conn), before, "down: {label}");
+
+                    let refused = "SELECT count(*) FROM pragma_foreign_key_check";
+                    assert_eq!(query_i64(conn, refused), 0, "{label}");
+                    assert_eq!(foreign_keys(conn), enforced, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// A foreign key that closes a cycle is added, and one that made it is dropped, with every row.
+#[test]
+fn a_foreign_key_that_closes_a_cycle_is_added_and_dropped() {
+    let (_, schema) = DEEP[0];
+    let mut ex = seeded(&format!(
+        "{}; ALTER TABLE top ADD COLUMN best INTEGER; UPDATE top SET best = 1;",
+        schema.replace("ACT", "ON DELETE CASCADE")
+    ));
+    let before = rows_and_keys(ex.connection());
+    let (_dir, migrations) = migration(
+        r#"{"op": "add_foreign_key", "table": "top", "columns": ["best"],
+            "references": {"table": "sale", "columns": ["id"]}, "on_delete": "CASCADE"}"#,
+    );
+
+    up(&mut ex, &migrations, None).expect("up");
+    let closed = rows_and_keys(ex.connection());
+    for ((name, rows, _), (_, kept, _)) in before.iter().zip(&closed) {
+        assert_eq!(rows, kept, "{name}");
+    }
+    assert_ne!(closed, before);
+
+    down(&mut ex, &migrations, 1).expect("down");
+    assert_eq!(rows_and_keys(ex.connection()), before);
+}
+
+/// A grandchild with a row its foreign key refuses, which no copy would take, stops the migration before any statement,
+/// and is named.
+#[test]
+fn a_grandchild_that_cannot_be_copied_is_named_before_any_statement() {
+    let mut ex = Recorded {
+        inner: seeded(
+            "CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE album (id INTEGER PRIMARY KEY, top_id INTEGER REFERENCES top (id) ON DELETE CASCADE);
+             CREATE TABLE sale (id INTEGER PRIMARY KEY, album_id INTEGER REFERENCES album (id) ON DELETE CASCADE);
+             INSERT INTO top VALUES (1, 'a'); INSERT INTO album VALUES (1, 1); INSERT INTO sale VALUES (1, 1);
+             PRAGMA foreign_keys = OFF; INSERT INTO sale VALUES (2, 7);",
+        ),
+        sent: Vec::new(),
+        snapshots: 0,
+    };
+    let before = dump(ex.inner.connection());
+    let (_dir, migrations) = migration(&drop_column("top", "code"));
+
+    let err = up(&mut ex, &migrations, None).expect_err("a sale with no album");
+
+    assert!(
+        matches!(err, MigrateError::ForeignKeyViolation { ref table, rows: 1 } if table == "sale"),
+        "{err:?}"
+    );
+    assert!(ex.sent.is_empty() && ex.snapshots == 0);
+    assert_eq!(dump(ex.inner.connection()), before);
 }

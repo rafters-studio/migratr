@@ -475,6 +475,43 @@ fn plan_refuses_an_added_foreign_key_over_a_missing_parent_as_up_does() {
     );
 }
 
+/// A rebuild names every table it touches in its plan, however far below the one that changes.
+#[test]
+fn plan_shows_each_table_a_rebuild_touches() {
+    let p = Project::new();
+    let write = |name: &str, text: &str| fs::write(p.dir().join(name), text).expect("migration");
+    write(
+        "20260101000000_shop.json",
+        r#"{"up": [
+          {"op": "create_table", "table": "artist", "columns": [
+            {"name": "id", "type": "TEXT", "primary_key": 1}, {"name": "code", "type": "TEXT", "unique": true}]},
+          {"op": "create_table", "table": "album", "columns": [
+            {"name": "id", "type": "TEXT", "primary_key": 1}, {"name": "artist_id", "type": "TEXT",
+             "references": {"table": "artist", "column": "id", "on_delete": "CASCADE"}}]},
+          {"op": "create_table", "table": "sale", "columns": [
+            {"name": "id", "type": "TEXT", "primary_key": 1}, {"name": "album_id", "type": "TEXT",
+             "references": {"table": "album", "column": "id", "on_delete": "CASCADE"}}]}]}"#,
+    );
+    assert_eq!(p.run(&["up"]).code, 0);
+    write(
+        "20260101000001_no_code.json",
+        r#"{"up": [{"op": "drop_column", "table": "artist",
+          "column": {"name": "code", "type": "TEXT", "unique": true}}]}"#,
+    );
+
+    let plan = p.run(&["plan"]).stdout;
+
+    for table in ["artist", "album", "sale"] {
+        for step in [
+            format!("FROM \"{table}\""),
+            format!("DROP TABLE \"{table}\""),
+            format!("RENAME TO \"{table}\""),
+        ] {
+            assert_eq!(plan.matches(&step).count(), 1, "{step} in\n{plan}");
+        }
+    }
+}
+
 #[test]
 fn dev_brings_the_places_ledger_so_its_migrations_come_down_applied() {
     let Some(smugglr) = std::env::var_os("SMUGGLR").filter(|s| !s.is_empty()) else {

@@ -1651,8 +1651,9 @@ fn place_lacks_migration(world: &mut World) {
     );
 }
 
-/// parent and child, child referencing parent, as the first migration makes them. note is
-/// UNIQUE, so dropping it rebuilds parent with child rather than running an in-place DROP COLUMN.
+/// parent, child referencing it, and toy referencing child and itself, as the first migration
+/// makes them. note is UNIQUE, so dropping it rebuilds all three rather than running an in-place
+/// DROP COLUMN.
 const FAMILY: &str = r#"{"up": [
   {"op": "create_table", "table": "parent", "columns": [
     {"name": "id", "type": "INTEGER", "primary_key": 1},
@@ -1664,10 +1665,18 @@ const FAMILY: &str = r#"{"up": [
     {"name": "parent", "type": "INTEGER", "not_null": true,
      "references": {"table": "parent", "column": "id"}},
     {"name": "v", "type": "TEXT"}]},
-  {"op": "create_index", "name": "child_parent", "table": "child", "columns": ["parent"]}
+  {"op": "create_index", "name": "child_parent", "table": "child", "columns": ["parent"]},
+  {"op": "create_table", "table": "toy", "columns": [
+    {"name": "id", "type": "INTEGER", "primary_key": 1},
+    {"name": "child", "type": "INTEGER",
+     "references": {"table": "child", "column": "id", "on_delete": "CASCADE"}},
+    {"name": "part_of", "type": "INTEGER",
+     "references": {"table": "toy", "column": "id", "on_delete": "RESTRICT"}}]}
 ]}"#;
 
 const PARENT_ROWS: &str = "SELECT id || ':' || name FROM parent ORDER BY id";
+const TOY_ROWS: &str =
+    "SELECT id || ':' || child || ':' || ifnull(part_of, '') FROM toy ORDER BY id";
 const CHILD_ROWS: &str = "SELECT id || ':' || parent || ':' || v FROM child ORDER BY id";
 
 #[given("migratr dev against a d1:// place whose table parent is referenced by child")]
@@ -1696,6 +1705,10 @@ fn dev_against_d1(world: &mut World) {
             "INSERT INTO child VALUES ({c}, {}, 'child {c}');",
             c % 20 + 1
         ));
+        batch.push_str(&format!(
+            "INSERT INTO toy VALUES ({c}, {c}, nullif({}, 0));",
+            c - 1
+        ));
     }
     sql(&place, &batch);
     world.env = d1::serve("shop", place.to_str().expect("UTF-8 path"));
@@ -1708,6 +1721,7 @@ fn dev_against_d1(world: &mut World) {
     dev_ready(world);
     world.planned.1 = rows(&place_file(world), PARENT_ROWS);
     world.planned.1.extend(rows(&place_file(world), CHILD_ROWS));
+    world.planned.1.extend(rows(&place_file(world), TOY_ROWS));
 }
 
 #[given("a local migration that rebuilds parent")]
@@ -1771,6 +1785,9 @@ fn every_row(world: &mut World) {
     let children = rows(&place, CHILD_ROWS);
     assert_eq!(children.len(), 50);
     found.extend(children);
+    let toys = rows(&place, TOY_ROWS);
+    assert_eq!(toys.len(), 50);
+    found.extend(toys);
     assert_eq!(found, world.planned.1);
 }
 

@@ -90,6 +90,8 @@ enum Fault {
     SchemaThenAfter(String, String, &'static str),
 }
 
+const DEEP: &str = "families deeper than one level";
+
 struct Break {
     case: &'static str,
     fault: Fault,
@@ -184,6 +186,20 @@ fn breaks() -> Vec<Break> {
             case: "views",
             fault: Fault::After("DROP TRIGGER view_shout_insert;"),
         },
+        // What a rebuild one level deep does to a family of four.
+        Break {
+            case: DEEP,
+            fault: Fault::After("DELETE FROM deep_cascade_b;"),
+        },
+        Break {
+            case: DEEP,
+            fault: Fault::After("DELETE FROM deep_set_null_b;"),
+        },
+        Break {
+            case: DEEP,
+            fault: Fault::After("DELETE FROM deep_set_default_c WHERE id = 1;"),
+        },
+        schema_break(DEEP, "ON DELETE SET NULL", "ON DELETE CASCADE"),
     ]);
     all
 }
@@ -297,6 +313,13 @@ fn the_known_smugglr_rebuild_defects_are_caught() {
                 "ON DELETE CASCADE",
                 "ON DELETE NO ACTION",
             ),
+        ),
+        (
+            "migratr#108",
+            Break {
+                case: DEEP,
+                fault: Fault::After("DELETE FROM deep_cascade_c;"),
+            },
         ),
         (
             "smugglr#344",
