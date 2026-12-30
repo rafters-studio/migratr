@@ -317,6 +317,29 @@ pub(crate) fn index_names_column(sql: &str, ident: &str) -> bool {
     tokens.iter().skip(after).any(|t| t.names(ident))
 }
 
+/// The columns a CREATE UNIQUE INDEX keeps unique over every row, and the statement's text from
+/// the column list on. `None` for another statement, a partial index, or one over an expression.
+pub(crate) fn unique_index(sql: &str) -> Option<(Vec<String>, &str)> {
+    let toks = tokens_and_literals(sql);
+    if !toks.get(1)?.is_keyword("UNIQUE") || toks.iter().any(|t| t.is_keyword("WHERE")) {
+        return None;
+    }
+    let (_, table) = on_table(&toks)?;
+    let list = &toks[table + 1..];
+    let mut columns = Vec::new();
+    for (i, token) in list.iter().enumerate() {
+        if token.kind != TokenKind::Punct {
+            continue;
+        }
+        match token.text.as_str() {
+            "(" if i > 0 => return None,
+            "(" | "," => columns.push(list.get(i + 1)?.text.clone()),
+            _ => {}
+        }
+    }
+    Some((columns, &sql[toks[table].span.end..]))
+}
+
 /// Whether `sql` contains `keyword` as a bare word. A quoted identifier spelled the same way
 /// does not count.
 pub fn has_keyword(sql: &str, keyword: &str) -> bool {

@@ -14,7 +14,7 @@ use crate::sql_ddl::{
     self, TableBody, TokenKind, count_references, create_table_name_span, has_keyword,
     index_names_column, is_foreign_key_item, leading_identifier, mentions_identifier,
     names_own_column, quote_ident, quote_literal, references_clause, rename_references, table_body,
-    tokens,
+    tokens, unique_index,
 };
 
 /// A change to one table that the rebuild makes.
@@ -623,14 +623,15 @@ fn copied_columns(parsed: &ParsedTable, dropped: Option<usize>) -> String {
 /// 1. drop the triggers and views that name a table of the family, directly or through
 ///    another view
 /// 2. create each new table under a free name, the table's own first, every foreign key to a
-///    table of the family naming that table's new name
+///    table of the family naming that table's new name, and under a free name each unique index
+///    that a foreign key of the family relies on
 /// 3. copy the rows, rowids included, each table's after those it references, and carry each
 ///    sqlite_sequence value to its new table
 /// 4. drop the old tables, each after those that reference it, which drops their indexes and
 ///    triggers; in a cycle an empty table takes a dropped one's name until the last is dropped
 /// 5. rename the new tables, the table's own first, so SQLite rewrites the references to the
 ///    final names
-/// 6. recreate the indexes, then the views, then the triggers
+/// 6. drop the indexes of step 2, and recreate the indexes, then the views, then the triggers
 ///
 /// Triggers are recreated after the copy, so they never fire on copied rows. No statement
 /// creates a TEMP object or sets foreign_keys: with foreign keys on, the copy refuses a row
@@ -827,6 +828,49 @@ pub(crate) fn rebuild_statements(
             .map(|v| format!("DROP VIEW {}", quote_ident(&v.name))),
     );
     statements.extend(creates.iter().cloned());
+    // SQLite refuses to write to a table, or to one that references it, while a referenced key
+    // of its is not unique, and an index that makes it so has its name until the old table goes.
+    let mut keys: Vec<(&str, Vec<&str>)> = Vec::new();
+    let declared: Vec<ForeignKey> = (members.iter())
+        .flat_map(|(member, _, _)| foreign_keys(schema, member.info))
+        .collect();
+    for key in &declared {
+        keys.push((
+            &key.parent,
+            key.pairs.iter().map(|(_, to)| to.as_str()).collect(),
+        ));
+    }
+    if let TableChange::AddForeignKey { key, .. } = change {
+        let to = &key.references;
+        keys.push((&to.table, to.columns.iter().map(String::as_str).collect()));
+    }
+    let mut stand_ins = Vec::new();
+    for index in &family_dependents.indexes {
+        let Some((columns, list)) = index.sql.as_deref().and_then(unique_index) else {
+            continue;
+        };
+        let is_key = keys.iter().any(|(parent, key)| {
+            parent.eq_ignore_ascii_case(&index.tbl_name)
+                && key.len() == columns.len()
+                && key
+                    .iter()
+                    .all(|k| columns.iter().any(|c| c.eq_ignore_ascii_case(k)))
+        });
+        let table = renames
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(&index.tbl_name));
+        if let (true, Some((_, new_name))) = (is_key, table) {
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let name = free_name(&refs, "_migratr_rebuild_key");
+            statements.push(format!(
+                "CREATE UNIQUE INDEX {} ON {}{list}",
+                quote_ident(&name),
+                quote_ident(new_name)
+            ));
+            stand_ins.push(format!("DROP INDEX {}", quote_ident(&name)));
+            taken.push(name);
+        }
+    }
     for (((member, _, copied), new_name), create) in members.iter().zip(&new_names).zip(&creates) {
         let old = &member.object.name;
         statements.push(format!(
@@ -876,6 +920,7 @@ pub(crate) fn rebuild_statements(
             quote_ident(&m.object.name)
         )
     }));
+    statements.extend(stand_ins);
     statements.extend(family_dependents.all().filter_map(|o| o.sql.clone()));
     Ok(statements)
 }

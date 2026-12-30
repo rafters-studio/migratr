@@ -1645,3 +1645,43 @@ fn a_row_in_a_cycle_names_its_parent_as_sqlite_compares_them() {
     up(&mut ex, &migrations, None).expect("up");
     assert_eq!(rows_and_keys(ex.connection()), before);
 }
+
+/// A parent key may be unique only by an index, as Prisma writes it, at every level and in a
+/// cycle. The rows that reference it are kept, and a table with none there is no trouble.
+#[test]
+fn a_parent_key_unique_only_by_an_index_keeps_its_rows() {
+    let family = "CREATE TABLE top (id INTEGER NOT NULL, slug TEXT COLLATE NOCASE, code TEXT UNIQUE BEST);
+         CREATE UNIQUE INDEX top_id ON top (id); CREATE UNIQUE INDEX \"top slug\" ON \"top\" (slug DESC, [id]);
+         CREATE TABLE album (id INTEGER PRIMARY KEY, top_id INTEGER, slug TEXT,
+           FOREIGN KEY (top_id, slug) REFERENCES top (id, slug) ON DELETE CASCADE);
+         CREATE UNIQUE INDEX album_slug ON album ('slug');
+         CREATE TABLE sale (id INTEGER PRIMARY KEY, slug TEXT REFERENCES album (slug) ON DELETE CASCADE);";
+    let rows = "INSERT INTO top (id, slug, code) VALUES (1, 'A', 'x'), (2, 'b', 'y');
+         INSERT INTO album VALUES (1, 1, 'a'), (2, 2, 'b'), (3, NULL, NULL);
+         INSERT INTO sale VALUES (1, 'a'), (2, 'b'), (3, NULL);";
+    let none = "INSERT INTO top (id, slug, code) VALUES (1, 'A', 'x');";
+    for best in ["", ", best TEXT REFERENCES album (slug)"] {
+        for rows in [rows, none] {
+            let mut ex = D1Like {
+                inner: seeded(&format!("{} {rows}", family.replace(" BEST", best))),
+                sent: Vec::new(),
+            };
+            let before = rows_and_keys(ex.inner.connection());
+            let mut every = names(ex.inner.connection());
+            every.push("_migratr_migrations".to_string());
+            every.sort();
+            let (_dir, migrations) = migration(
+                r#"{"op": "drop_column", "table": "top",
+                    "column": {"name": "code", "type": "TEXT", "unique": true}}"#,
+            );
+
+            up(&mut ex, &migrations, None).unwrap_or_else(|e| panic!("up{best}: {e}"));
+            assert_eq!(rows_and_keys(ex.inner.connection()), before, "up{best}");
+            assert_eq!(names(ex.inner.connection()), every);
+
+            down(&mut ex, &migrations, 1).unwrap_or_else(|e| panic!("down{best}: {e}"));
+            assert_eq!(rows_and_keys(ex.inner.connection()), before, "down{best}");
+            assert_eq!(names(ex.inner.connection()), every);
+        }
+    }
+}
