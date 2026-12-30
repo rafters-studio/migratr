@@ -467,9 +467,10 @@ fn check_references(
                 .iter()
                 .map(|pair| format!("{} IS NOT NULL", child(pair)))
                 .collect();
+            // The + takes the child's own type away, so that the parent's decides, as in SQLite.
             let matched: Vec<String> = pairs
                 .iter()
-                .map(|pair| format!("\"parent\".{} = {}", quote_ident(&pair.1), child(pair)))
+                .map(|pair| format!("\"parent\".{} = +{}", quote_ident(&pair.1), child(pair)))
                 .collect();
             inserts.push(format!(
                 "INSERT INTO {} ({column}) SELECT 0 FROM {} AS \"child\" WHERE {} AND NOT EXISTS \
@@ -481,6 +482,9 @@ fn check_references(
                 matched.join(" AND "),
             ));
         }
+    }
+    if constraints.is_empty() {
+        return Vec::new();
     }
     let check = quote_ident(check);
     std::iter::once(format!("CREATE TABLE {check} ({})", constraints.join(", ")))

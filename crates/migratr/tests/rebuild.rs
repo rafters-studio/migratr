@@ -1607,3 +1607,41 @@ fn a_row_a_foreign_key_refuses_in_a_cycle_is_refused_on_d1_too() {
     );
     assert_eq!(dump(place.inner.connection()), before);
 }
+
+/// A table that references itself with `RESTRICT` waits for the commit, and is no longer checked
+/// once that reference is what goes.
+#[test]
+fn the_last_foreign_key_of_a_cycle_can_go() {
+    let mut ex = seeded(
+        "CREATE TABLE top (id INTEGER PRIMARY KEY, boss INTEGER REFERENCES top (id) ON DELETE RESTRICT);
+         INSERT INTO top VALUES (1, NULL), (2, 1);",
+    );
+    let before = rows_and_keys(ex.connection());
+    let (_dir, migrations) = migration(
+        r#"{"op": "drop_foreign_key", "definition": {"table": "top", "columns": ["boss"],
+            "references": {"table": "top", "columns": ["id"]}, "on_delete": "RESTRICT"}}"#,
+    );
+
+    up(&mut ex, &migrations, None).expect("up");
+    let (_, rows, keys) = &rows_and_keys(ex.connection())[0];
+    assert_eq!((rows, keys), (&before[0].1, &Vec::new()));
+
+    down(&mut ex, &migrations, 1).expect("down");
+    assert_eq!(rows_and_keys(ex.connection()), before);
+}
+
+/// SQLite gives a child's value the type of its parent's column before it compares them, so a
+/// number in a column of no type names the row whose key is that number as text.
+#[test]
+fn a_row_in_a_cycle_names_its_parent_as_sqlite_compares_them() {
+    let mut ex = seeded(
+        "CREATE TABLE top (id TEXT PRIMARY KEY, code TEXT UNIQUE, best INTEGER REFERENCES album (id));
+         CREATE TABLE album (id INTEGER PRIMARY KEY, top_id REFERENCES top (id));
+         INSERT INTO top VALUES ('1', 'a', NULL); INSERT INTO album VALUES (1, 1); UPDATE top SET best = 1;",
+    );
+    let before = rows_and_keys(ex.connection());
+    let (_dir, migrations) = migration(&drop_column("top", "code"));
+
+    up(&mut ex, &migrations, None).expect("up");
+    assert_eq!(rows_and_keys(ex.connection()), before);
+}
