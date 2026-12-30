@@ -77,6 +77,9 @@ pub(crate) enum TokenKind {
     Bare,
     /// A `"x"`, `` `x` `` or `[x]` identifier; `text` holds it unquoted.
     Quoted,
+    /// A `'x'`; `text` holds it unquoted. [`tokens`] leaves it out: a string, but SQLite takes it for a name where only
+    /// a name can stand, as after `REFERENCES`.
+    Literal,
     /// One of `(`, `)`, `,` or `.`.
     Punct,
 }
@@ -105,6 +108,13 @@ impl Token {
 /// The words, quoted identifiers and structural punctuation of `sql`, in order. String
 /// literals, comments and operators produce no tokens.
 pub(crate) fn tokens(sql: &str) -> Vec<Token> {
+    let mut found = tokens_and_literals(sql);
+    found.retain(|t| t.kind != TokenKind::Literal);
+    found
+}
+
+/// [`tokens`] with the string literals too.
+fn tokens_and_literals(sql: &str) -> Vec<Token> {
     let mut out = Vec::new();
     let mut chars = sql.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
@@ -127,18 +137,7 @@ pub(crate) fn tokens(sql: &str) -> Vec<Token> {
             continue;
         }
         match c {
-            '\'' => {
-                while let Some((_, n)) = chars.next() {
-                    if n == '\'' {
-                        if chars.peek().map(|&(_, p)| p) == Some('\'') {
-                            chars.next();
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-            '"' | '`' | '[' => {
+            '\'' | '"' | '`' | '[' => {
                 let close = if c == '[' { ']' } else { c };
                 let mut text = String::new();
                 let mut end = sql.len();
@@ -155,7 +154,11 @@ pub(crate) fn tokens(sql: &str) -> Vec<Token> {
                     text.push(n);
                 }
                 out.push(Token {
-                    kind: TokenKind::Quoted,
+                    kind: if c == '\'' {
+                        TokenKind::Literal
+                    } else {
+                        TokenKind::Quoted
+                    },
                     text,
                     span: at..end,
                 });
@@ -238,6 +241,12 @@ pub(crate) fn trigger_target(sql: &str) -> Option<(String, String)> {
     let name = toks.get(at).filter(|t| t.kind != TokenKind::Punct)?;
     let (table, _) = on_table(&toks[at + 1..])?;
     Some((name.text.clone(), table))
+}
+
+/// Whether `sql` may name `table`: a string that spells it counts, since SQLite takes `'t'` for
+/// a table's name.
+pub(crate) fn mentions_table(sql: &str, table: &str) -> bool {
+    tokens_and_literals(sql).iter().any(|t| t.names(table))
 }
 
 /// Whether `sql` names `ident` as a bare word or quoted identifier.
@@ -332,7 +341,7 @@ fn parent_at(tokens: &[Token], at: usize) -> usize {
 /// Whether `item`, a table constraint of a CREATE TABLE body, is a `FOREIGN KEY` over exactly
 /// `columns` that references `parent`, with or without a `CONSTRAINT name` before it.
 pub(crate) fn is_foreign_key_item(item: &str, columns: &[String], parent: &str) -> bool {
-    let toks = tokens(item);
+    let toks = tokens_and_literals(item);
     let mut at = if toks.first().is_some_and(|t| t.is_keyword("CONSTRAINT")) {
         2
     } else {
@@ -366,7 +375,7 @@ pub(crate) fn is_foreign_key_item(item: &str, columns: &[String], parent: &str) 
 /// parent table, its column list, its ON, MATCH and DEFERRABLE parts, any `CONSTRAINT name`
 /// before it, and the whitespace before that. `None` when no such clause references `parent`.
 pub(crate) fn references_clause(item: &str, parent: &str) -> Option<Range<usize>> {
-    let toks = tokens(item);
+    let toks = tokens_and_literals(item);
     let kw = |at: usize, word: &str| toks.get(at).is_some_and(|t| t.is_keyword(word));
     let at = (0..toks.len()).find(|&i| {
         kw(i, "REFERENCES")
@@ -415,7 +424,7 @@ pub(crate) fn references_clause(item: &str, parent: &str) -> Option<Range<usize>
 /// `sql` with each table a `REFERENCES` clause names that is the first of a pair in `renames`
 /// naming the pair's second instead.
 pub(crate) fn rename_references(sql: &str, renames: &[(&str, &str)]) -> String {
-    let toks = tokens(sql);
+    let toks = tokens_and_literals(sql);
     let mut out = String::with_capacity(sql.len());
     let mut at = 0;
     for pair in toks.windows(2) {
@@ -423,7 +432,8 @@ pub(crate) fn rename_references(sql: &str, renames: &[(&str, &str)]) -> String {
         if !keyword.is_keyword("REFERENCES") {
             continue;
         }
-        if let Some((_, to)) = renames.iter().find(|(from, _)| name.names(from)) {
+        let renamed = |(from, _): &&(&str, &str)| name.names(from);
+        if let Some((_, to)) = renames.iter().find(renamed) {
             out.push_str(&sql[at..name.span.start]);
             out.push_str(&quote_ident(to));
             at = name.span.end;
@@ -431,6 +441,14 @@ pub(crate) fn rename_references(sql: &str, renames: &[(&str, &str)]) -> String {
     }
     out.push_str(&sql[at..]);
     out
+}
+
+/// How many `REFERENCES` clauses of `sql` name `parent`, as [`rename_references`] finds them.
+pub(crate) fn count_references(sql: &str, parent: &str) -> usize {
+    tokens_and_literals(sql)
+        .windows(2)
+        .filter(|pair| pair[0].is_keyword("REFERENCES") && pair[1].names(parent))
+        .count()
 }
 
 /// The byte range of the table name in a `CREATE [TEMP] TABLE [IF NOT EXISTS] [schema.]name`

@@ -1539,3 +1539,71 @@ fn a_grandchild_that_cannot_be_copied_is_named_before_any_statement() {
     assert!(ex.sent.is_empty() && ex.snapshots == 0);
     assert_eq!(dump(ex.inner.connection()), before);
 }
+
+/// SQLite takes `REFERENCES 'top'`, and a view or trigger that names a table so. A reference
+/// not renamed would stay on the old table, and take the copied rows with it.
+#[test]
+fn a_table_named_in_any_quotes_is_found() {
+    for name in [
+        "top",
+        "TOP",
+        "\"top\"",
+        "`top`",
+        "[top]",
+        "'top'",
+        "'Top'",
+        "/* 'top' */ 'top'",
+    ] {
+        for key in [
+            format!("top_id INTEGER REFERENCES {name}(id) ON DELETE CASCADE"),
+            format!("top_id INTEGER, FOREIGN KEY (top_id) REFERENCES {name} ON DELETE CASCADE"),
+        ] {
+            let mut ex = seeded(&format!(
+                "CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+                 CREATE TABLE album (id INTEGER PRIMARY KEY, {key});
+                 CREATE VIEW ids AS SELECT id FROM {name};
+                 CREATE TABLE audit (id INTEGER PRIMARY KEY);
+                 CREATE TRIGGER counted AFTER INSERT ON audit BEGIN DELETE FROM {name} WHERE id = 7; END;
+                 INSERT INTO top VALUES (1, 'a'); INSERT INTO album VALUES (1, 1), (2, 1);"
+            ));
+            let before = rows_and_keys(ex.connection());
+            let every = names(ex.connection());
+            let (_dir, migrations) = migration(&drop_column("top", "code"));
+
+            up(&mut ex, &migrations, None).unwrap_or_else(|e| panic!("{key}: {e}"));
+
+            let conn = ex.connection();
+            assert_eq!(rows_and_keys(conn), before, "{key}");
+            assert!(every.iter().all(|name| names(conn).contains(name)));
+            assert_eq!(query_i64(conn, "SELECT count(*) FROM ids"), 1);
+            conn.execute("INSERT INTO audit VALUES (1)", [])
+                .expect("the trigger works");
+        }
+    }
+}
+
+/// On D1 no count is made before the rebuild, so the rows a foreign key refuses are found when
+/// the migration commits, in a cycle too.
+#[test]
+fn a_row_a_foreign_key_refuses_in_a_cycle_is_refused_on_d1_too() {
+    let mut place = D1Like {
+        inner: seeded(&format!(
+            "{} INSERT INTO refund VALUES (3, 7);",
+            DEEP[2].1.replace("ACT", "ON DELETE CASCADE")
+        )),
+        sent: Vec::new(),
+    };
+    let before = dump(place.inner.connection());
+    let (_dir, migrations) = migration(&drop_column("top", "code"));
+
+    let err = up(&mut place, &migrations, None).expect_err("a refund of no sale");
+
+    assert!(
+        matches!(err, MigrateError::Apply { .. })
+            && err
+                .to_string()
+                .contains("a row of refund names no row of sale"),
+        "{err}"
+    );
+    assert_eq!(dump(place.inner.connection()), before);
+}

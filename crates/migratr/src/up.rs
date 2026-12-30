@@ -326,8 +326,9 @@ fn table_change(op: &Op) -> Option<TableChange> {
         Op::AddColumn { column, .. } => TableChange::AddColumn {
             definition: rebuilt_column_def(column),
         },
-        Op::AddForeignKey(key) => TableChange::AddConstraint {
+        Op::AddForeignKey(key) => TableChange::AddForeignKey {
             definition: foreign_key_item(key),
+            key: key.clone(),
         },
         Op::DropForeignKey { definition } => TableChange::DropForeignKey {
             columns: definition.columns.clone(),
