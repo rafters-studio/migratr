@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.1
+
+Patch release: a table rebuild no longer loses rows in the tables below it, with no new command, no public type changed, no change to the migration file format and no schema migration.
+
+**In 0.2.0 and 0.3.0, a migration that rebuilt a table other tables reference could delete or change rows further down the family, and still report success.** With `artist` <- `album` <- `sale`, rebuilding `artist` kept every `artist` and `album` row but could empty `sale`. Nothing in 0.3.1 brings lost rows back.
+
+You may have been hit if all of these are true:
+
+- You ran `up` or `down` with 0.2.0 or 0.3.0, or `smugglr sync --migratr` with smugglr 0.6.4 to 0.6.7, which carries the same code. Updating the migratr CLI does not change the copy inside smugglr.
+- The migration, or its revert, rebuilt a table. These operations do: adding or dropping a foreign key; adding a UNIQUE, primary key or stored generated column; and dropping a column that is UNIQUE, indexed, in the primary key or a foreign key, or named by a CHECK, a generated column or a table constraint. Dropping any other column does not rebuild.
+- Foreign keys were on, as they are by default, and the rebuilt table had a table two or more levels below it whose foreign key is `ON DELETE CASCADE` (its rows were deleted, and so on down), or `SET NULL` or `SET DEFAULT` with no default (its reference became NULL). One level was enough when the foreign key names its table in single quotes, `REFERENCES 'artist'(id)`.
+
+Those deletes and updates also fired the triggers on the tables they reached. In a table that references itself, or tables that reference each other in a cycle, the rebuild kept the rows but could fire their triggers, so look for rows your triggers wrote at the time of the migration.
+
+To check, compare the row counts and the NULL foreign keys of those lower tables with a copy from before the migration. Check both databases if you shipped with `up --smuggl`, `down --smuggl` or `smugglr sync --migratr`, since the loss can reach the place too. `PRAGMA foreign_key_check` does not find this loss, because what is left is consistent. A migration or revert that drops a column first takes a snapshot of a local file in `.migratr/snapshots`, which has the rows unless a later migration or revert that drops something or runs raw SQL has replaced it. Copy it elsewhere before you run anything more. Adding a column, and adding or dropping a foreign key, take no snapshot. smugglr keeps its own snapshot only until both sides are in step. Without a snapshot you need your own backup.
+
+### New
+- **`install.ps1` installs migratr on Windows** (PR #107, #106): `irm https://raw.githubusercontent.com/rafters-studio/migratr/main/install.ps1 | iex` installs the latest release, or the one `MIGRATR_VERSION` names, after checking it against the release's `checksums.txt`.
+
+### Fixed
+- **A rebuild takes every table that references the table, however deep** (PR #109, #108): the family was the table and those that reference it directly, so dropping an old child let its foreign keys act on grandchildren that had not been copied. It is now every table below, copied parents first and dropped children first, and `migratr plan` shows each one. Tables that reference each other in a cycle are rebuilt too, with foreign keys checked at the commit. On a real D1 database, through smugglr, four families (a three-table cascade, a self-reference with `RESTRICT`, a cycle of two, and a parent key unique only by an index) kept every row, key, index, trigger and view. A migration that 0.3.0 applied to a family whose rebuild differs in 0.3.1 has the hash of the old revert statements in the ledger, so `down --smuggl` refuses to revert it on the place.
+- **References the rebuild missed or refused** (PR #109, #108): a table named in single quotes is now found, in foreign keys, views and triggers. If a foreign key SQLite lists cannot be found in its table's statement, the rebuild is refused before the first statement, naming the table. A parent key that is unique only by a `CREATE UNIQUE INDEX` no longer fails with "foreign key mismatch".
+
 ## 0.3.0
 
 Minor release: a new command surface and a ledger schema migration, plus a public type that changes in a way that breaks code built against 0.2. The CLI gains `migratr dev`, `up --smuggl`, `down --smuggl`, `--discover`, the `migratr.jsonc` settings file and `--config`. `LedgerRow` gains the public fields `up_hash` and `down_hash`, and it is not `#[non_exhaustive]`, so a `^0.2` dependent that builds a `LedgerRow` literal would fail to compile against a 0.2.x. The ledger's schema changes: the next `up`, `down`, `record_applied` or `record_note` on a database whose `_migratr_migrations` lacks them runs `ALTER TABLE _migratr_migrations ADD COLUMN up_hash TEXT` and `... ADD COLUMN down_hash TEXT`, inside the same atomic run as the first migration it applies or reverts, and keeps every existing row. Rows written before this release keep NULL hashes. Ledger versions 0 and 1 are now reserved for notes, and the ledger readers leave them out, so a migration numbered 0 or 1 would no longer be seen. Migration versions are timestamps, so no real migration takes those numbers. The migration file format is unchanged and every existing file keeps its checksum. Every crate now declares `rust-version = "1.89"`, a new minimum toolchain, because rusqlite 0.41 needs it. The `rusqlite` feature is on by default, `RusqliteExecutor::new` takes a `rusqlite::Connection`, and libsqlite3-sys links `sqlite3`, so only one version of it can be in a build: a dependent that uses rusqlite anywhere in its graph must move to rusqlite 0.41 (libsqlite3-sys 0.39) with migratr.
