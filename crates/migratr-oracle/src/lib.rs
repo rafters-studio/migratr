@@ -180,6 +180,12 @@ pub fn cases() -> Vec<HazardCase> {
             },
             probe: |conn| run(VIEWS, conn, views),
         },
+        HazardCase {
+            name: DEEP_FAMILIES,
+            schema: DEEP_SCHEMA.as_str(),
+            seed: |conn| seed(conn, &DEEP_SEED),
+            probe: |conn| run(DEEP_FAMILIES, conn, deep_families),
+        },
     ]
 }
 
@@ -192,6 +198,7 @@ const TYPELESS_COLUMN: &str = "typeless columns";
 const TRIGGER_REFIRE: &str = "trigger re-fire";
 const DESCENDING_KEY: &str = "INTEGER PRIMARY KEY DESC";
 const VIEWS: &str = "views";
+const DEEP_FAMILIES: &str = "families deeper than one level";
 
 /// What a check found, before the case name is attached.
 struct Miss {
@@ -879,18 +886,111 @@ fn views(conn: &Connection) -> Result<(), Miss> {
     Ok(())
 }
 
+// Families deeper than one level: for each ON DELETE action, tables that reference each other
+// down four levels, one that references itself above a child, and three in a cycle.
+
+const DEEP_ACTIONS: [(&str, &str); 5] = [
+    ("cascade", "CASCADE"),
+    ("set_null", "SET NULL"),
+    ("set_default", "SET DEFAULT"),
+    ("restrict", "RESTRICT"),
+    ("no_action", "NO ACTION"),
+];
+
+/// Each table by its name after the action's, with the one it references.
+const DEEP_TABLES: [(&str, Option<&str>); 9] = [
+    ("a", None),
+    ("b", Some("a")),
+    ("c", Some("b")),
+    ("d", Some("c")),
+    ("own", Some("own")),
+    ("own_child", Some("own")),
+    ("ring_a", Some("ring_c")),
+    ("ring_b", Some("ring_a")),
+    ("ring_c", Some("ring_b")),
+];
+
+static DEEP_SCHEMA: LazyLock<String> = LazyLock::new(|| {
+    deep_tables(|table, parent, action| {
+        let parent_id = parent.map_or(String::new(), |parent| {
+            format!(
+                "parent_id INTEGER DEFAULT {FALLBACK} REFERENCES {parent} (id) ON DELETE {action},"
+            )
+        });
+        format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, {parent_id} code TEXT UNIQUE);\n")
+    })
+});
+
+/// Each row references the row of its own id, in one transaction, since a ring has no first.
+static DEEP_SEED: LazyLock<String> = LazyLock::new(|| {
+    let rows = deep_tables(|table, parent, _| {
+        let (column, ids) = match parent {
+            Some(_) => (
+                ", parent_id",
+                [PARENT, FALLBACK].map(|id| format!("({id}, {id})")),
+            ),
+            None => ("", [PARENT, FALLBACK].map(|id| format!("({id})"))),
+        };
+        format!(
+            "INSERT INTO {table} (id{column}) VALUES {};\n",
+            ids.join(", ")
+        )
+    });
+    format!("BEGIN; PRAGMA defer_foreign_keys = ON;\n{rows}COMMIT;")
+});
+
+/// `each` of every table, its parent and its action, in order.
+fn deep_tables(each: impl Fn(&str, Option<&str>, &str) -> String) -> String {
+    let mut all = String::new();
+    for (slug, action) in DEEP_ACTIONS {
+        for (table, parent) in DEEP_TABLES {
+            let parent = parent.map(|parent| format!("deep_{slug}_{parent}"));
+            all += &each(&format!("deep_{slug}_{table}"), parent.as_deref(), action);
+        }
+    }
+    all
+}
+
+/// Every row is there and points where it did, and each foreign key still names its parent and
+/// its action.
+fn deep_families(conn: &Connection) -> Result<(), Miss> {
+    for (slug, action) in DEEP_ACTIONS {
+        for (table, parent) in DEEP_TABLES {
+            let table = format!("deep_{slug}_{table}");
+            let kept = parent.map_or("", |_| " AND parent_id = id");
+            require_rows(
+                conn,
+                "rows below",
+                &format!("SELECT count(*) FROM {table} WHERE id IN ({PARENT}, {FALLBACK}){kept}"),
+                2,
+            )?;
+            let Some(parent) = parent else { continue };
+            require_rows(
+                conn,
+                "foreign key",
+                &format!(
+                    "SELECT count(*) FROM pragma_foreign_key_list('{table}') \
+                     WHERE \"table\" = 'deep_{slug}_{parent}' AND on_delete = '{action}'"
+                ),
+                1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn case_names_are_distinct_and_cover_the_nine_hazards() {
+    fn case_names_are_distinct_and_cover_the_ten_hazards() {
         let names: Vec<&str> = cases().iter().map(|case| case.name).collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(names.len(), 9);
-        assert_eq!(sorted.len(), 9);
+        assert_eq!(names.len(), 10);
+        assert_eq!(sorted.len(), 10);
     }
 
     #[test]

@@ -8,12 +8,13 @@
 //! they are and no TEMP object, so they run the same on a local file and on a place, such as
 //! D1, that refuses TEMP objects and cannot turn foreign keys off.
 
-use crate::executor::{SchemaObject, SchemaSnapshot, TableInfo};
-use crate::migration::{Column, MigrateError, Migration, Op};
+use crate::executor::{ColumnInfo, SchemaObject, SchemaSnapshot, TableInfo};
+use crate::migration::{Column, ForeignKeyDef, MigrateError, Migration, Op};
 use crate::sql_ddl::{
-    TableBody, TokenKind, create_table_name_span, has_keyword, index_names_column,
-    is_foreign_key_item, leading_identifier, mentions_identifier, names_own_column, quote_ident,
-    quote_literal, references_clause, rename_references, table_body, tokens,
+    self, TableBody, TokenKind, count_references, create_table_name_span, has_keyword,
+    index_names_column, is_foreign_key_item, leading_identifier, mentions_identifier,
+    names_own_column, quote_ident, quote_literal, references_clause, rename_references, table_body,
+    tokens, unique_index,
 };
 
 /// A change to one table that the rebuild makes.
@@ -27,9 +28,11 @@ pub(crate) enum TableChange {
     AddColumn {
         definition: String,
     },
-    /// Adds a table constraint, as the last item of the stored CREATE statement.
-    AddConstraint {
+    /// Adds the foreign key `key`, as the last item of the stored CREATE statement, where
+    /// `definition` is its SQL.
+    AddForeignKey {
         definition: String,
+        key: ForeignKeyDef,
     },
     /// Removes the foreign key over `columns` that references `parent`: a table-level
     /// `FOREIGN KEY` item, or the `REFERENCES` clause of the one column's definition.
@@ -255,6 +258,14 @@ fn index_names(object: &SchemaObject, column: &str) -> bool {
         .is_some_and(|sql| index_names_column(sql, column))
 }
 
+/// [`mentions`] for a table, which a string can name too.
+fn mentions_table(object: &SchemaObject, table: &str) -> bool {
+    object
+        .sql
+        .as_deref()
+        .is_some_and(|sql| sql_ddl::mentions_table(sql, table))
+}
+
 fn mentions(object: &SchemaObject, name: &str) -> bool {
     object
         .sql
@@ -328,7 +339,7 @@ impl<'a> Dependents<'a> {
                 .iter()
                 .filter(|o| o.kind == "view")
                 .filter(|o| !dropped.iter().any(|d| d.eq_ignore_ascii_case(&o.name)))
-                .filter(|o| dropped.iter().any(|d| mentions(o, d)))
+                .filter(|o| dropped.iter().any(|d| mentions_table(o, d)))
                 .map(|o| o.name.as_str())
                 .collect();
             if more.is_empty() {
@@ -346,7 +357,7 @@ impl<'a> Dependents<'a> {
                 .collect(),
             views: of_kind("view").filter(|o| is_dropped(&o.name)).collect(),
             triggers: of_kind("trigger")
-                .filter(|o| is_dropped(&o.tbl_name) || dropped.iter().any(|d| mentions(o, d)))
+                .filter(|o| is_dropped(&o.tbl_name) || dropped.iter().any(|d| mentions_table(o, d)))
                 .collect(),
         }
     }
@@ -356,29 +367,228 @@ impl<'a> Dependents<'a> {
     }
 }
 
-/// `table` and, after it, each other table with a foreign key that references it: the family a
-/// rebuild of `table` rebuilds, since SQLite refuses to drop a table that a kept table
-/// references while foreign keys are on.
+/// `table` and, after it, every table that references it, directly or through others: the family
+/// a rebuild of `table` rebuilds. SQLite empties a table before it drops it, and every foreign
+/// key on the way acts on the rows it reaches, so a table left out would lose rows or what they
+/// point at. Each table comes after those of the family it references, except in a cycle.
 pub(crate) fn family(schema: &SchemaSnapshot, table: &str) -> Vec<String> {
     let name = schema
         .tables
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(table))
         .map_or(table, |t| t.name.as_str());
-    std::iter::once(name.to_string())
+    let mut reached = vec![name];
+    let mut at = 0;
+    while let Some(&parent) = reached.get(at) {
+        for t in &schema.tables {
+            if references(t, parent) && !reached.contains(&t.name.as_str()) {
+                reached.push(&t.name);
+            }
+        }
+        at += 1;
+    }
+    let rest = schema
+        .tables
+        .iter()
+        .filter(|t| t.name != name && reached.contains(&t.name.as_str()))
+        .collect();
+    std::iter::once(name)
         .chain(
-            schema
+            in_order(rest, |t, parent| references(t, &parent.name))
+                .into_iter()
+                .map(|t| t.name.as_str()),
+        )
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a foreign key of `table` references `parent`.
+fn references(table: &TableInfo, parent: &str) -> bool {
+    table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.table.eq_ignore_ascii_case(parent))
+}
+
+/// The statements that refuse a copied row whose foreign key names no row, in the table `check`,
+/// made and dropped: `tables` are the family's, `renames` their names now, and `change` what the
+/// first one is rebuilt for. SQLite's own count of such rows is no use once foreign keys wait
+/// for the commit, since emptying the old tables takes the same rows off it again.
+fn check_references(
+    schema: &SchemaSnapshot,
+    tables: &[&TableInfo],
+    renames: &[(&str, &str)],
+    change: &TableChange,
+    check: &str,
+) -> Vec<String> {
+    let now = |name: &str| {
+        let renamed = renames
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(name));
+        quote_ident(renamed.map_or(name, |(_, new)| new))
+    };
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let (mut constraints, mut inserts) = (Vec::new(), Vec::new());
+    for (i, table) in tables.iter().enumerate() {
+        let mut keys = foreign_keys(schema, table);
+        if i == 0 {
+            match change {
+                TableChange::AddForeignKey { key, .. } => keys.push(ForeignKey {
+                    parent: key.references.table.clone(),
+                    pairs: (key.columns.iter().cloned())
+                        .zip(key.references.columns.iter().cloned())
+                        .collect(),
+                }),
+                TableChange::DropForeignKey { columns, parent } => {
+                    keys.retain(|ForeignKey { parent: to, pairs }| {
+                        !(same(to, parent)
+                            && pairs.len() == columns.len()
+                            && pairs
+                                .iter()
+                                .zip(columns)
+                                .all(|((from, _), c)| same(from, c)))
+                    })
+                }
+                TableChange::DropColumn { column } => {
+                    keys.retain(|key| !key.pairs.iter().any(|(from, _)| same(from, column)));
+                }
+                TableChange::AddColumn { .. } => {}
+            }
+        }
+        for ForeignKey { parent, pairs } in keys {
+            let column = format!("\"c{}\"", constraints.len());
+            let words = format!("a row of {} names no row of {parent}", table.name);
+            constraints.push(format!(
+                "{column} CONSTRAINT {} CHECK ({column})",
+                quote_ident(&words)
+            ));
+            let child = |(from, _): &(String, String)| format!("\"child\".{}", quote_ident(from));
+            let present: Vec<String> = pairs
+                .iter()
+                .map(|pair| format!("{} IS NOT NULL", child(pair)))
+                .collect();
+            // The + takes the child's own type away, so that the parent's decides, as in SQLite.
+            let matched: Vec<String> = pairs
+                .iter()
+                .map(|pair| format!("\"parent\".{} = +{}", quote_ident(&pair.1), child(pair)))
+                .collect();
+            inserts.push(format!(
+                "INSERT INTO {} ({column}) SELECT 0 FROM {} AS \"child\" WHERE {} AND NOT EXISTS \
+                 (SELECT 1 FROM {} AS \"parent\" WHERE {}) LIMIT 1",
+                quote_ident(check),
+                now(&table.name),
+                present.join(" AND "),
+                now(&parent),
+                matched.join(" AND "),
+            ));
+        }
+    }
+    if constraints.is_empty() {
+        return Vec::new();
+    }
+    let check = quote_ident(check);
+    std::iter::once(format!("CREATE TABLE {check} ({})", constraints.join(", ")))
+        .chain(inserts)
+        .chain(std::iter::once(format!("DROP TABLE {check}")))
+        .collect()
+}
+
+/// A foreign key: the table it references, and its columns, each with the one it names, the
+/// primary key's where it names none.
+struct ForeignKey {
+    parent: String,
+    pairs: Vec<(String, String)>,
+}
+
+/// The foreign keys `table` declares.
+fn foreign_keys(schema: &SchemaSnapshot, table: &TableInfo) -> Vec<ForeignKey> {
+    let mut keys: Vec<(i64, ForeignKey)> = Vec::new();
+    for fk in &table.foreign_keys {
+        let to = fk.to.clone().or_else(|| {
+            let parent = schema
                 .tables
                 .iter()
-                .filter(|t| !t.name.eq_ignore_ascii_case(name))
-                .filter(|t| {
-                    t.foreign_keys
-                        .iter()
-                        .any(|fk| fk.table.eq_ignore_ascii_case(name))
-                })
-                .map(|t| t.name.clone()),
-        )
-        .collect()
+                .find(|t| t.name.eq_ignore_ascii_case(&fk.table))?;
+            let column = parent.columns.iter().find(|c| c.pk == fk.seq + 1)?;
+            Some(column.name.clone())
+        });
+        let pair = (fk.from.clone(), to.unwrap_or_default());
+        match keys.iter_mut().find(|(id, _)| *id == fk.id) {
+            Some((_, key)) => key.pairs.push(pair),
+            None => keys.push((
+                fk.id,
+                ForeignKey {
+                    parent: fk.table.clone(),
+                    pairs: vec![pair],
+                },
+            )),
+        }
+    }
+    keys.into_iter().map(|(_, key)| key).collect()
+}
+
+/// The columns and keys of an empty table that stands for `parent`, dropped, while `tables` still
+/// reference it: SQLite does not run a foreign key's action on a table when another table that one
+/// references is missing. `None` when none of `tables` references it.
+fn referenced_keys(
+    schema: &SchemaSnapshot,
+    parent: &TableInfo,
+    tables: &[&TableInfo],
+) -> Option<String> {
+    let list = |columns: &[&str]| -> String {
+        let quoted: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+        quoted.join(", ")
+    };
+    let mut referenced: Vec<String> = tables
+        .iter()
+        .flat_map(|table| foreign_keys(schema, table))
+        .filter(|key| key.parent.eq_ignore_ascii_case(&parent.name))
+        .map(|key| {
+            list(
+                &key.pairs
+                    .iter()
+                    .map(|(_, to)| to.as_str())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    referenced.sort();
+    referenced.dedup();
+    if referenced.is_empty() {
+        return None;
+    }
+    let mut primary: Vec<&ColumnInfo> = parent.columns.iter().filter(|c| c.pk > 0).collect();
+    primary.sort_by_key(|c| c.pk);
+    let primary = list(&primary.iter().map(|c| c.name.as_str()).collect::<Vec<_>>());
+    let mut items = vec![list(
+        &parent
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+    )];
+    if !primary.is_empty() {
+        items.push(format!("PRIMARY KEY ({primary})"));
+    }
+    items.extend(referenced.iter().map(|key| format!("UNIQUE ({key})")));
+    Some(items.join(", "))
+}
+
+/// `tables`, each after the others it waits for, and otherwise in the order given.
+/// In a cycle, where each waits for another, the first one left goes next.
+fn in_order(
+    mut tables: Vec<&TableInfo>,
+    waits: impl Fn(&TableInfo, &TableInfo) -> bool,
+) -> Vec<&TableInfo> {
+    let mut ordered = Vec::with_capacity(tables.len());
+    while !tables.is_empty() {
+        let next = tables
+            .iter()
+            .position(|t| !tables.iter().any(|o| o.name != t.name && waits(t, o)))
+            .unwrap_or(0);
+        ordered.push(tables.remove(next));
+    }
+    ordered
 }
 
 /// The column list that copies a table's rows into its new table, rowids included; `dropped`
@@ -408,23 +618,28 @@ fn copied_columns(parsed: &ParsedTable, dropped: Option<usize>) -> String {
 }
 
 /// The statements that rebuild `table` with `change` applied, together with each table that
-/// references it (its [`family`]), in order:
+/// references it, directly or through others (its [`family`]), in order:
 ///
 /// 1. drop the triggers and views that name a table of the family, directly or through
 ///    another view
 /// 2. create each new table under a free name, the table's own first, every foreign key to a
-///    table of the family naming that table's new name
-/// 3. copy the rows, rowids included, the table's own first, and carry each sqlite_sequence
-///    value to its new table
-/// 4. drop the old referencing tables, then the old table, which drops their indexes and
-///    triggers
+///    table of the family naming that table's new name, and under a free name each unique index
+///    that a foreign key of the family relies on
+/// 3. copy the rows, rowids included, each table's after those it references, and carry each
+///    sqlite_sequence value to its new table
+/// 4. drop the old tables, each after those that reference it, which drops their indexes and
+///    triggers; in a cycle an empty table takes a dropped one's name until the last is dropped
 /// 5. rename the new tables, the table's own first, so SQLite rewrites the references to the
 ///    final names
-/// 6. recreate the indexes, then the views, then the triggers
+/// 6. drop the indexes of step 2, and recreate the indexes, then the views, then the triggers
 ///
 /// Triggers are recreated after the copy, so they never fire on copied rows. No statement
 /// creates a TEMP object or sets foreign_keys: with foreign keys on, the copy refuses a row
-/// they refuse.
+/// they refuse. Where tables of the family reference each other in a cycle, the foreign keys are
+/// checked when the migration commits and not at each statement (`PRAGMA defer_foreign_keys`), as
+/// D1 allows too, and the copied rows are checked before any old table is dropped
+/// ([`check_references`]). There, and in a table that references itself, a drop has a key's action change
+/// rows of old tables, which are copied by then, and the triggers on them are dropped first.
 ///
 /// Refused before any statement with `UnparseableTable` when the stored CREATE statement of a
 /// table of the family cannot be split into column definitions that match its columns, or
@@ -491,7 +706,7 @@ pub(crate) fn rebuild_statements(
             parsed.with_item_after(parsed.info.columns.len() - 1, definition),
             None,
         ),
-        TableChange::AddConstraint { definition } => (
+        TableChange::AddForeignKey { definition, .. } => (
             parsed.with_item_after(parsed.body.items.len() - 1, definition),
             None,
         ),
@@ -521,6 +736,23 @@ pub(crate) fn rebuild_statements(
             .iter()
             .map(|c| (c, c.sql.to_string(), copied_columns(c, None))),
     );
+
+    // A reference left on an old table would have the copied rows go with it, so every one must
+    // be found in its statement to be renamed, however it is spelled.
+    for (member, _, _) in &members {
+        for parent in &family_names {
+            let mut keys: Vec<i64> = (member.info.foreign_keys.iter())
+                .filter(|fk| fk.table.eq_ignore_ascii_case(parent))
+                .map(|fk| fk.id)
+                .collect();
+            keys.dedup();
+            if count_references(member.sql, parent) != keys.len() {
+                return Err(MigrateError::UnparseableTable {
+                    table: member.object.name.clone(),
+                });
+            }
+        }
+    }
 
     let mut taken: Vec<String> = schema.objects.iter().map(|o| o.name.clone()).collect();
     let mut new_names: Vec<String> = Vec::with_capacity(members.len());
@@ -554,19 +786,41 @@ pub(crate) fn rebuild_statements(
     let family_refs: Vec<&str> = family_names.iter().map(String::as_str).collect();
     let family_dependents = Dependents::of(schema, &family_refs);
     let in_family = |name: &str| family_refs.iter().any(|f| f.eq_ignore_ascii_case(name));
-    let survives_drops = |trigger: &&&SchemaObject| {
-        !in_family(&trigger.tbl_name)
-            && !family_dependents
+    // In a cycle no order copies every row after its parent, or drops every table after those
+    // that reference it, and a table's own RESTRICT refuses to have it emptied.
+    let in_a_cycle = members.iter().enumerate().any(|(i, (member, _, _))| {
+        (i + 1..members.len()).any(|later| {
+            references(member.info, &members[later].0.object.name)
+                || mentions_identifier(&creates[i], &new_names[later])
+        }) || member.info.foreign_keys.iter().any(|fk| {
+            fk.table.eq_ignore_ascii_case(&member.object.name)
+                && fk.on_delete.eq_ignore_ascii_case("RESTRICT")
+        })
+    });
+    // There, and in a table that references itself, a drop has foreign keys delete or change rows
+    // of old tables, which would fire the triggers on them.
+    let fires = in_a_cycle
+        || members
+            .iter()
+            .any(|(member, _, _)| references(member.info, &member.object.name));
+    let goes_by_itself = |trigger: &&&SchemaObject| {
+        (in_family(&trigger.tbl_name) && !fires)
+            || family_dependents
                 .views
                 .iter()
                 .any(|v| v.name.eq_ignore_ascii_case(&trigger.tbl_name))
     };
-    let mut statements: Vec<String> = family_dependents
-        .triggers
-        .iter()
-        .filter(survives_drops)
-        .map(|t| format!("DROP TRIGGER {}", quote_ident(&t.name)))
-        .collect();
+    let mut statements: Vec<String> = Vec::new();
+    if in_a_cycle {
+        statements.push("PRAGMA defer_foreign_keys = ON".to_string());
+    }
+    statements.extend(
+        family_dependents
+            .triggers
+            .iter()
+            .filter(|trigger| !goes_by_itself(trigger))
+            .map(|t| format!("DROP TRIGGER {}", quote_ident(&t.name))),
+    );
     statements.extend(
         family_dependents
             .views
@@ -574,6 +828,49 @@ pub(crate) fn rebuild_statements(
             .map(|v| format!("DROP VIEW {}", quote_ident(&v.name))),
     );
     statements.extend(creates.iter().cloned());
+    // SQLite refuses to write to a table, or to one that references it, while a referenced key
+    // of its is not unique, and an index that makes it so has its name until the old table goes.
+    let mut keys: Vec<(&str, Vec<&str>)> = Vec::new();
+    let declared: Vec<ForeignKey> = (members.iter())
+        .flat_map(|(member, _, _)| foreign_keys(schema, member.info))
+        .collect();
+    for key in &declared {
+        keys.push((
+            &key.parent,
+            key.pairs.iter().map(|(_, to)| to.as_str()).collect(),
+        ));
+    }
+    if let TableChange::AddForeignKey { key, .. } = change {
+        let to = &key.references;
+        keys.push((&to.table, to.columns.iter().map(String::as_str).collect()));
+    }
+    let mut stand_ins = Vec::new();
+    for index in &family_dependents.indexes {
+        let Some((columns, list)) = index.sql.as_deref().and_then(unique_index) else {
+            continue;
+        };
+        let is_key = keys.iter().any(|(parent, key)| {
+            parent.eq_ignore_ascii_case(&index.tbl_name)
+                && key.len() == columns.len()
+                && key
+                    .iter()
+                    .all(|k| columns.iter().any(|c| c.eq_ignore_ascii_case(k)))
+        });
+        let table = renames
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(&index.tbl_name));
+        if let (true, Some((_, new_name))) = (is_key, table) {
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let name = free_name(&refs, "_migratr_rebuild_key");
+            statements.push(format!(
+                "CREATE UNIQUE INDEX {} ON {}{list}",
+                quote_ident(&name),
+                quote_ident(new_name)
+            ));
+            stand_ins.push(format!("DROP INDEX {}", quote_ident(&name)));
+            taken.push(name);
+        }
+    }
     for (((member, _, copied), new_name), create) in members.iter().zip(&new_names).zip(&creates) {
         let old = &member.object.name;
         statements.push(format!(
@@ -593,13 +890,29 @@ pub(crate) fn rebuild_statements(
             ));
         }
     }
-    statements.extend(
-        members
-            .iter()
-            .skip(1)
-            .chain(members.iter().take(1))
-            .map(|(m, _, _)| format!("DROP TABLE {}", quote_ident(&m.object.name))),
-    );
+    if in_a_cycle {
+        let infos: Vec<&TableInfo> = members.iter().map(|(m, _, _)| m.info).collect();
+        let check = free_name(
+            &taken.iter().map(String::as_str).collect::<Vec<_>>(),
+            "_migratr_rebuild_check",
+        );
+        statements.extend(check_references(schema, &infos, &renames, change, &check));
+    }
+    let old = members[1..].iter().chain(&members[..1]);
+    let old = old.map(|(m, _, _)| m.info).collect();
+    let mut old = in_order(old, |t, child| references(child, &t.name));
+    let mut hollow = Vec::new();
+    while !old.is_empty() {
+        let dropped = old.remove(0);
+        let name = quote_ident(&dropped.name);
+        statements.push(format!("DROP TABLE {name}"));
+        // Only in a cycle is a dropped table still referenced.
+        if let Some(keys) = referenced_keys(schema, dropped, &old) {
+            statements.push(format!("CREATE TABLE {name} ({keys})"));
+            hollow.push(format!("DROP TABLE {name}"));
+        }
+    }
+    statements.extend(hollow);
     statements.extend(members.iter().zip(&new_names).map(|((m, _, _), new_name)| {
         format!(
             "ALTER TABLE {} RENAME TO {}",
@@ -607,6 +920,7 @@ pub(crate) fn rebuild_statements(
             quote_ident(&m.object.name)
         )
     }));
+    statements.extend(stand_ins);
     statements.extend(family_dependents.all().filter_map(|o| o.sql.clone()));
     Ok(statements)
 }
@@ -796,6 +1110,29 @@ mod tests {
                 "{broken}: {err:?}"
             );
         }
+    }
+
+    /// Whatever spelling the scan does not know, SQLite says the foreign key is there.
+    #[test]
+    fn a_reference_not_found_in_its_statement_is_refused_by_name() {
+        let mut ex = executor(
+            "CREATE TABLE top (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+             CREATE TABLE album (id INTEGER PRIMARY KEY, top_id INTEGER REFERENCES top (id));",
+        );
+        let mut schema = ex.read_schema().expect("schema");
+        assert!(rebuild_statements(&schema, "top", &drop_column("code")).is_ok());
+        let album = schema.objects.iter_mut().find(|o| o.name == "album");
+        let sql = &mut album.expect("album").sql;
+        *sql = sql
+            .take()
+            .map(|sql| sql.replace("REFERENCES top", "REFERENCES \"to\" \"p\""));
+
+        let err = rebuild_statements(&schema, "top", &drop_column("code")).expect_err("refused");
+
+        assert!(
+            matches!(err, MigrateError::UnparseableTable { ref table } if table == "album"),
+            "{err}"
+        );
     }
 
     #[test]
